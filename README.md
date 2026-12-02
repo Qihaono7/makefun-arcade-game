@@ -18,8 +18,11 @@ step, no server, no network: everything is inline in that one file.
 Collect the golden energy sparks to build a combo multiplier (up to ×8).
 Blast void mites, spinners, splitters and comets; clear a wave for a bonus
 of 250 × wave. Capsules drop from destroyed enemies: **S** shield, **R**
-rapid fire, **M** magnet, **B** bomb. Three lives; the score, lives and wave
-number stay on screen, and game over shows your final score and best.
+rapid fire, **M** magnet, **B** bomb, **W** spread shot, **P** piercing
+bullets, **H** homing bullets, **N** nova shockwave, **T** slow, **+**
+repair (+1 life), **D** double score and sparks. Three lives; the score,
+lives and wave number stay on screen, and game over shows your final score
+and best.
 
 ## What's inside
 

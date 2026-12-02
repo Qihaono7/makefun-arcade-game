@@ -46,17 +46,37 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const TAU = Math.PI * 2;
 const MONO = "'Orbitron','Consolas','Courier New',monospace";
 const COMBO_WINDOW = 3.5;
+/* legend strip: a solid black row at the very top of the canvas listing all
+   11 power-ups. It is interface only — the playfield's top edge is TOP, and
+   no gameplay entity may ever go above it. */
+const TOP = 44;
 function angTo(x1, y1, x2, y2) { return Math.atan2(y2 - y1, x2 - x1); }
 function dist2(x1, y1, x2, y2) { const dx = x2 - x1, dy = y2 - y1; return dx * dx + dy * dy; }
-/* squared distance from a point to a segment — stops fast bullets tunneling past enemies */
-function segDist2(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1, dy = y2 - y1;
-  const l2 = dx * dx + dy * dy;
+function segDist2(x1, y1, x2, y2, px, py) { /* squared distance from a point to a segment (LEGACY-P1-1) */
+  const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy;
   let t = l2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / l2;
-  t = clamp(t, 0, 1);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
   return dist2(px, py, x1 + t * dx, y1 + t * dy);
 }
-
+function segFirstContact(x1, y1, dx, dy, l2, segLen, R) {
+  /* First contact of the segment (x1,y1)->(x1+dx,y1+dy) with the circle of
+     radius R centred at the origin, in the segment's own relative frame
+     (LEGACY-P2-1, P1-01). The HIT test uses the distance to the SEGMENT
+     (clamped projection); the first-contact TIME uses the distance to the
+     LINE (unclamped projection) — the clamped distance shrinks the
+     half-chord when the projection falls past the segment end, which
+     inverts the hit ordering. Returns null (no hit) or {t, tr}: t is the
+     first-contact time, clamped to 0 (already in contact at frame start);
+     tr is the raw centre projection, used as the tie-break. */
+  const tRaw = l2 === 0 ? 0 : ((0 - x1) * dx + (0 - y1) * dy) / l2;
+  const t = clamp(tRaw, 0, 1);
+  const dPerpSeg2 = dist2(0, 0, x1 + t * dx, y1 + t * dy);
+  if (dPerpSeg2 >= R * R) return null;
+  const dPerpLine2 = dist2(0, 0, x1 + tRaw * dx, y1 + tRaw * dy);
+  const halfChord = Math.sqrt(Math.max(0, R * R - dPerpLine2));
+  const tFirst = Math.max(0, tRaw - (segLen === 0 ? 0 : halfChord / segLen));
+  return { t: tFirst, tr: tRaw };
+}
 /* ---- synthesized sound (WebAudio, no files) ---- */
 const SFX = {
   ctx: null, muted: false, noiseBuf: null,
@@ -115,12 +135,14 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyP' && G.state === 'playing') { G.state = 'paused'; for (const k in keys) keys[k] = false; mouse.down = false; }
   else if (e.code === 'KeyP' && G.state === 'paused') { G.state = 'playing'; }
   if (e.code === 'Enter' && G.state === 'title') startGame();
-  if (e.code === 'Enter' && G.state === 'over' && G.time - G.overAt > 0.6) startGame();
-  if (e.code === 'KeyR' && G.state === 'over' && G.time - G.overAt > 0.6) startGame();
+  /* a frozen staged over screen has no death beat to protect: its 0.6s gate
+     would never open because G.time is frozen (P0-2) */
+  if (e.code === 'Enter' && G.state === 'over' && (freezeDemo || G.time - G.overAt > 0.6)) startGame();
+  if (e.code === 'KeyR' && G.state === 'over' && (freezeDemo || G.time - G.overAt > 0.6)) startGame();
 });
 window.addEventListener('keyup', (e) => { keys[e.code] = false; });
-cv.addEventListener('mousemove', (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
-cv.addEventListener('mousedown', (e) => { SFX.init(); mouse.down = true; mouse.x = e.clientX; mouse.y = e.clientY; if (G.state === 'title') startGame(); else if (G.state === 'over' && G.time - G.overAt > 0.6) startGame(); });
+cv.addEventListener('mousemove', (e) => { mouse.x = e.clientX; mouse.y = Math.max(e.clientY, TOP); /* the aim never points into the legend strip (decision 3) */ });
+cv.addEventListener('mousedown', (e) => { if (e.clientY < TOP) return; /* clicks on the legend strip do nothing: no fire, no start, no restart (decision 3) */ SFX.init(); mouse.down = true; mouse.x = e.clientX; mouse.y = e.clientY; if (G.state === 'title') startGame(); else if (G.state === 'over' && (freezeDemo || G.time - G.overAt > 0.6)) startGame(); });
 window.addEventListener('mouseup', () => { mouse.down = false; });
 document.addEventListener('visibilitychange', () => { if (document.hidden && G.state === 'playing') G.state = 'paused'; });
 window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.down = false; });
@@ -129,7 +151,7 @@ window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; m
    writes the best score or localStorage, so staged states can't pollute
    real records. freezeDemo stops update() so a staged frame stays exactly
    as staged for the screenshot. */
-const DEMO = new URLSearchParams(location.search).has('shot');
+let DEMO = new URLSearchParams(location.search).has('shot');
 let freezeDemo = false;
 let respawnClearPending = false; /* bullet-clear deferred out of the ebullets loop (P0) */
 
@@ -139,12 +161,12 @@ const G = {
   combo: 0, comboT: 0, mult: 1, shake: 0, time: 0,
   waveT: 0, spawnT: 0, spawnLeft: 0, banner: '', bannerT: 0,
   newBest: false, overScore: 0, overWave: 0, overAt: 0, dieT: 0,
-  maxCombo: 0, maxMult: 0, kills: 0, sparks: 0, bulletsCleared: false,
+  maxCombo: 0, maxMult: 1, kills: 0, sparks: 0, bulletsCleared: false,
 };
 try { G.best = parseInt(localStorage.getItem('nova-harvest-best') || '0', 10) || 0; } catch (e) { G.best = 0; }
 
-const player = { x: 0, y: 0, vx: 0, vy: 0, angle: -Math.PI / 2, r: 14, fireCd: 0, invuln: 0, shield: 0, rapid: 0, magnet: 0, thrust: 0 };
-let bullets = [], ebullets = [], enemies = [], sparks = [], parts = [], floats = [], powerups = [], stars = [];
+const player = { x: 0, y: 0, vx: 0, vy: 0, px: 0, py: 0, angle: -Math.PI / 2, r: 14, fireCd: 0, invuln: 0, shield: 0, rapid: 0, magnet: 0, thrust: 0, spread: 0, streams: 1, pierce: 0, homing: 0, nova: 0, novaT: 0, novaPulses: 0, slow: 0, double: 0 };
+let bullets = [], ebullets = [], enemies = [], sparks = [], parts = [], floats = [], powerups = [], rings = [], stars = [];
 
 /* ---- pre-rendered glow sprites + backdrop ---- */
 const GLOWS = {};
@@ -161,6 +183,27 @@ function initGlows() {
   GLOWS.yellow = glowSprite('#ffd94d'); GLOWS.green = glowSprite('#7dff6a');
   GLOWS.white = glowSprite('#ffffff'); GLOWS.orange = glowSprite('#ff9a3d');
   GLOWS.red = glowSprite('#ff4d5e'); GLOWS.violet = glowSprite('#a78bfa');
+  GLOWS.blue = glowSprite('#8fb8ff'); GLOWS.rose = glowSprite('#ff8ab0');
+  GLOWS.amber = glowSprite('#ffb84d');
+}
+/* capsule definitions: letter, color, glow sprite key, drop weight.
+   The original 4 keep their exact colors/letters. Total weight 11.5. */
+const POW = {
+  shield: { letter: 'S', color: '#35e0ff', glow: 'cyan', weight: 1 },
+  rapid: { letter: 'R', color: '#ff9a3d', glow: 'orange', weight: 1 },
+  magnet: { letter: 'M', color: '#7dff6a', glow: 'green', weight: 1 },
+  bomb: { letter: 'B', color: '#ffffff', glow: 'white', weight: 1 },
+  spread: { letter: 'W', color: '#a78bfa', glow: 'violet', weight: 2 },
+  pierce: { letter: 'P', color: '#ff4d5e', glow: 'red', weight: 1 },
+  homing: { letter: 'H', color: '#ff4fd8', glow: 'magenta', weight: 1 },
+  nova: { letter: 'N', color: '#ffd94d', glow: 'yellow', weight: 1 },
+  slow: { letter: 'T', color: '#8fb8ff', glow: 'blue', weight: 1 },
+  repair: { letter: '+', color: '#ff8ab0', glow: 'rose', weight: 0.5 },
+  double: { letter: 'D', color: '#ffb84d', glow: 'amber', weight: 1 },
+};
+function glowFor(color) {
+  for (const k in POW) if (POW[k].color === color) return GLOWS[POW[k].glow];
+  return GLOWS.white;
 }
 let backdrop = null;
 function buildBackdrop() {
@@ -198,20 +241,47 @@ function initStars() {
 }
 
 /* ---- spawning ---- */
-function spawnSpark(x, y) {
-  /* the cap scales with the wave so a late-wave bomb harvest is not silently truncated */
-  if (sparks.length >= 24 + G.wave * 2) return;
+function spawnSpark(x, y, force) {
+  /* the cap scales with the wave so a late-wave bomb harvest is not silently truncated.
+     force bypasses the cap: doubled kill drops land in full (P1-2). */
+  if (!force && sparks.length >= 24 + G.wave * 2) return;
   sparks.push({ x: x !== undefined ? x : R(40, W - 40), y: y !== undefined ? y : R(90, H - 60), vx: R(-14, 14), vy: R(-14, 14), r: 7, ph: R(0, TAU), life: 14 });
 }
 function spawnEnemy(kind, x, y) {
   const edge = RI(0, 3);
-  if (x === undefined) {
+  const randomPos = x === undefined;
+  if (randomPos) {
     if (edge === 0) { x = -30; y = R(80, H - 40); }
     else if (edge === 1) { x = W + 30; y = R(80, H - 40); }
-    else if (edge === 2) { x = R(0, W); y = -30; }
+    else if (edge === 2) { x = R(0, W); y = TOP; } /* top edge: enter at the strip's bottom edge, never inside it */
     else { x = R(0, W); y = H + 30; }
+    /* entry buffer (NEW-P1-2): a random wave spawn must not land inside the
+       player's collision range — retry a few times on another edge, then
+       accept. Explicit positions (splitter children, staged spots) are
+       placed by the caller and are not moved. */
+    const kr = kind === 'mite' ? 13 : kind === 'spinner' ? 20 : kind === 'splitter' ? 30 : 12;
+    const need = player.r + kr + 40;
+    for (let tries = 0; tries < 8 && dist2(x, y, player.x, player.y) < need * need; tries++) {
+      const e2 = RI(0, 3);
+      if (e2 === 0) { x = -30; y = R(80, H - 40); }
+      else if (e2 === 1) { x = W + 30; y = R(80, H - 40); }
+      else if (e2 === 2) { x = R(0, W); y = TOP; }
+      else { x = R(0, W); y = H + 30; }
+    }
+    if (dist2(x, y, player.x, player.y) < need * need) {
+      /* strict fallback (P2-04): 8 retries cannot guarantee the distance,
+         so take the corner farthest from the player — the arena is big
+         enough that it is always clear */
+      const corners = [[kr, TOP + kr], [W - kr, TOP + kr], [kr, H - kr], [W - kr, H - kr]];
+      let best = corners[0], bd = -1;
+      for (const c of corners) { const d2 = dist2(c[0], c[1], player.x, player.y); if (d2 > bd) { bd = d2; best = c; } }
+      x = best[0]; y = best[1];
+    }
   }
-  const base = { x, y, vx: 0, vy: 0, t: R(0, TAU), shootCd: R(1.2, 2.4), flash: 0 };
+  /* entered: sticky — once fully in play the enemy stays in play, so a
+     knockback can never make it unshootable again (P2-03). pentered/pwarn
+     are the start-of-frame snapshot, refreshed at the top of update(). */
+  const base = { x, y, vx: 0, vy: 0, t: R(0, TAU), shootCd: R(1.2, 2.4), flash: 0, entered: false, pentered: false, pwarn: 0 };
   if (kind === 'mite') Object.assign(base, { kind, r: 13, hp: 1, speed: R(125, 175), score: 50, color: 'magenta' });
   else if (kind === 'spinner') Object.assign(base, { kind, r: 20, hp: 3, speed: R(50, 75), score: 100, color: 'orange' });
   else if (kind === 'splitter') Object.assign(base, { kind, r: 30, hp: 5, speed: R(45, 60), score: 150, color: 'red' });
@@ -221,7 +291,13 @@ function spawnEnemy(kind, x, y) {
     base.lvx = Math.cos(a) * base.speed; base.lvy = Math.sin(a) * base.speed;
     base.baseSpeed = base.speed; /* restored after knockbacks (P2-4) */
     base.vx = 0; base.vy = 0; base.warn = 0.7; /* 0.7s edge warning before it launches */
+    base.pwarn = base.warn;
   }
+  /* an enemy spawned already fully in play (its top edge below the strip)
+     is in play from the first frame — otherwise a fast comet or a bullet
+     aimed at an explicit spot would tunnel past it in the one frame before
+     the snapshot (regression from the P2-02 snapshot) */
+  if (y - base.r >= TOP) { base.entered = true; base.pentered = true; }
   enemies.push(base);
 }
 function waveComp(n) {
@@ -240,16 +316,22 @@ function startWave(n) {
 }
 function startGame(seed) {
   if (seed !== undefined) rng = mulberry32(seed >>> 0);
-  bullets = []; ebullets = []; enemies = []; sparks = []; parts = []; floats = []; powerups = [];
+  freezeDemo = false; /* a staged (screenshot) screen ends here: Enter/click restarts into a live game (P0-2) */
+  DEMO = false; /* leaving a staged screen returns to normal play, so best-score recording resumes (P0-2) */
+  try { G.best = parseInt(localStorage.getItem('nova-harvest-best') || '0', 10) || 0; } catch (e) { /* localStorage unavailable: keep the in-memory best, don't zero it */ } /* a staged ?shot=over best (3420) is never written to storage, so re-reading here restores the real best (P0-2) */
+  bullets = []; ebullets = []; enemies = []; sparks = []; parts = []; floats = []; powerups = []; rings = [];
   G.score = 0; G.lives = 3; G.combo = 0; G.comboT = 0; G.mult = 1; G.newBest = false;
   G.shake = 0; G.waveT = 0; G.time = 0; G.dieT = 0; G.banner = ''; G.bannerT = 0;
   player.x = W / 2; player.y = H * 0.62; player.vx = 0; player.vy = 0;
+  player.px = player.x; player.py = player.y;
   player.angle = -Math.PI / 2; player.invuln = 2; player.shield = 0; player.rapid = 0; player.magnet = 0;
+  player.spread = 0; player.streams = 1; player.pierce = 0; player.homing = 0;
+  player.nova = 0; player.novaT = 0; player.novaPulses = 0; player.slow = 0; player.double = 0;
   player.fireCd = 0; player.thrust = 0;
   /* input state is physical: keyup/mouseup/blur keep it accurate, and a
      click/key held to start the game should keep firing/moving (P2-3) */
-  mouse.x = player.x; mouse.y = player.y - 120;
-  G.maxCombo = 0; G.maxMult = 0; G.kills = 0; G.sparks = 0; G.bulletsCleared = false;
+  mouse.x = player.x; mouse.y = Math.max(TOP, player.y - 120); /* the initial aim never points into the strip, even on a very short window */
+  G.maxCombo = 0; G.maxMult = 1; G.kills = 0; G.sparks = 0; G.bulletsCleared = false;
   for (let i = 0; i < 6; i++) spawnSpark();
   G.state = 'playing';
   startWave(1);
@@ -265,7 +347,7 @@ function startGame(seed) {
 }
 function addScore(n, x, y) {
   if (G.state !== 'playing') return; /* score is locked once the run ends */
-  const v = n * G.mult;
+  const v = n * G.mult * (player.double > 0 ? 2 : 1);
   G.score += v;
   floats.push({ x, y, text: '+' + v, life: 0.9, max: 0.9, color: '#ffd94d' });
 }
@@ -286,26 +368,54 @@ function burst(x, y, color, n, speed) {
 }
 function dropPowerup(x, y) {
   if (powerups.length >= 4) return;
-  const kinds = ['shield', 'rapid', 'magnet', 'bomb'];
-  powerups.push({ x, y, vx: R(-20, 20), vy: R(-10, 30), kind: kinds[RI(0, 3)], r: 13, ph: R(0, TAU), life: 12 });
+  /* weighted pick over all 11 capsules (total weight 11.5) */
+  const kinds = Object.keys(POW);
+  let total = 0;
+  for (const k of kinds) total += POW[k].weight;
+  let roll = rng() * total, kind = 'shield';
+  for (const k of kinds) { roll -= POW[k].weight; if (roll <= 0) { kind = k; break; } }
+  powerups.push({ x, y, vx: R(-20, 20), vy: R(-10, 30), kind, r: 13, ph: R(0, TAU), life: 12 });
 }
 function applyPowerup(kind) {
+  let label = kind.toUpperCase() + '!';
   if (kind === 'shield') player.shield = 1;
   else if (kind === 'rapid') player.rapid = 10;
   else if (kind === 'magnet') player.magnet = 10;
+  else if (kind === 'spread') { if (player.streams >= 4) label = 'SPREAD MAX!'; player.spread = 12; player.streams = Math.min(4, player.streams + 1); }
+  else if (kind === 'pierce') player.pierce = 10;
+  else if (kind === 'homing') player.homing = 10;
+  else if (kind === 'nova') { if (player.nova <= 0) player.novaT = 4; player.nova = 12; /* re-pickup refreshes only the duration, never the pulse timer (Q2) */ }
+  else if (kind === 'slow') player.slow = 5;
+  else if (kind === 'repair') { if (G.lives >= 3) return; G.lives++; }
+  else if (kind === 'double') player.double = 10;
   else if (kind === 'bomb') {
-    /* harvest payoff: cleared enemies and bullets become sparks */
+    /* harvest payoff: cleared enemies become sparks (enemy bullets just burst).
+       Enemies not yet in play — warning-phase comets and ones still entering
+       behind the strip — survive the bomb (decision 4, NEW-P1-2). */
+    const spots = [];
     for (const e of enemies) {
+      if (e.pwarn > 0 || !e.pentered) continue;
       G.kills++; addScore(e.score, e.x, e.y); burst(e.x, e.y, e.color, 10, 200);
+      /* count this enemy's own landed sparks: the guarantee is 2 per enemy
+         at its own spot, not 2 in total spread anywhere (P2-06) */
+      const before = sparks.length;
       spawnSpark(e.x + R(-14, 14), e.y + R(-14, 14));
       spawnSpark(e.x + R(-14, 14), e.y + R(-14, 14));
+      spots.push([e.x, e.y, sparks.length - before]);
+      /* a bomb kill rolls the same 10% power-up drop as a normal kill (P1-6) */
+      if (rng() < 0.10) dropPowerup(e.x, e.y);
     }
+    /* bomb kills strictly yield 2 sparks each, even past the spark cap
+       (decision 2): the shortfall is re-spawned past the cap at the
+       enemy's own spot, so each kill pays exactly 2 where it died */
+    for (const s of spots) for (let i = s[2]; i < 2; i++) spawnSpark(s[0] + R(-14, 14), s[1] + R(-14, 14), true);
     for (const b of ebullets) burst(b.x, b.y, 'magenta', 3, 120);
-    enemies = []; ebullets = [];
+    enemies = enemies.filter((e) => e.pwarn > 0 || !e.pentered);
+    ebullets = [];
     G.shake = Math.max(G.shake, 10);
     SFX.boom();
   }
-  floats.push({ x: player.x, y: player.y - 26, text: kind.toUpperCase() + '!', life: 1.1, max: 1.1, color: '#7dff6a' });
+  floats.push({ x: player.x, y: player.y - 26, text: label, life: 1.1, max: 1.1, color: '#7dff6a' });
   SFX.power();
 }
 function killEnemy(e, idx) {
@@ -313,12 +423,42 @@ function killEnemy(e, idx) {
   addScore(e.score, e.x, e.y);
   burst(e.x, e.y, e.color, e.kind === 'splitter' ? 26 : 14, 260);
   SFX.boom();
-  if (e.kind === 'splitter') { spawnEnemy('mite', e.x - 18, e.y); spawnEnemy('mite', e.x + 18, e.y); }
+  /* splitter children spawn on-screen, never past the edge (P2-3) or into the strip */
+  if (e.kind === 'splitter') { spawnEnemy('mite', clamp(e.x - 18, 20, W - 20), clamp(e.y, TOP, H - 20)); spawnEnemy('mite', clamp(e.x + 18, 20, W - 20), clamp(e.y, TOP, H - 20)); }
   /* harvest is the multiplier path: kills nearly always drop sparks */
-  const sparkN = e.kind === 'splitter' ? 4 : e.kind === 'spinner' ? 3 : 2;
+  const baseN = e.kind === 'splitter' ? 4 : e.kind === 'spinner' ? 3 : 2;
+  const sparkN = baseN * (player.double > 0 ? 2 : 1);
+  const sparkBefore = sparks.length;
   for (let i = 0; i < sparkN; i++) spawnSpark(e.x + R(-20, 20), e.y + R(-20, 20));
+  /* doubled drops land in full: any sparks the cap ate are re-spawned past it (P1-2).
+     Without double the cap still applies, as before. */
+  if (player.double > 0) for (let i = sparks.length - sparkBefore; i < sparkN; i++) spawnSpark(e.x + R(-20, 20), e.y + R(-20, 20), true);
   if (rng() < 0.10) dropPowerup(e.x, e.y);
   enemies.splice(idx, 1);
+}
+/* nova capsule: shockwave ring every 4s while active — 3 damage + knockback
+   to enemies within 260px. Visibly different from bomb (full-screen clear). */
+function novaPulse() {
+  rings.push({ x: player.x, y: player.y, r: 24, life: 0.6, max: 0.6 });
+  SFX.boom();
+  G.shake = Math.max(G.shake, 6);
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    if (e.pwarn > 0) continue; /* warning-phase comet: not yet in play (decision 4, P2-02) */
+    if (!e.pentered) continue; /* still entering behind the strip (NEW-P1-2, P2-02) */
+    const d = Math.sqrt(dist2(e.x, e.y, player.x, player.y));
+    if (d <= 260) {
+      const ux = d > 0.01 ? (e.x - player.x) / d : 1, uy = d > 0.01 ? (e.y - player.y) / d : 0;
+      e.hp -= 3; e.flash = 0.12;
+      e.x += ux * 40; e.y += uy * 40;
+      /* knockback never pushes an enemy off-screen (P2-3) or into the strip */
+      e.x = clamp(e.x, 20, W - 20); e.y = clamp(e.y, TOP, H - 20);
+      if (e.kind === 'comet') { e.vx += ux * 260; e.vy += uy * 260; } /* comets keep their launch speed */
+      else { e.vx = ux * 260; e.vy = uy * 260; }
+      burst(e.x, e.y, 'yellow', 6, 180);
+      if (e.hp <= 0) killEnemy(e, i);
+    }
+  }
 }
 function hurtPlayer() {
   if (player.invuln > 0 || G.state !== 'playing') return;
@@ -328,7 +468,7 @@ function hurtPlayer() {
     floats.push({ x: player.x, y: player.y - 26, text: 'SHIELD DOWN', life: 1, max: 1, color: '#35e0ff' });
     return;
   }
-  G.lives--; G.combo = 0; G.mult = 1;
+  G.lives--; G.combo = 0; G.comboT = 0; G.mult = 1;
   burst(player.x, player.y, 'cyan', 30, 320); SFX.hit(); G.shake = Math.max(G.shake, 12);
   if (G.lives <= 0) {
     /* death beat: combat stops now, the over screen lands 0.45s later */
@@ -340,6 +480,14 @@ function hurtPlayer() {
   } else {
     player.invuln = 2.2;
     player.x = W / 2; player.y = H * 0.62; player.vx = 0; player.vy = 0;
+    /* the respawn is a teleport, not motion: reset the swept-collision
+       anchor too, or the enemy CCD in this frame would span the jump (P2-01) */
+    player.px = player.x; player.py = player.y;
+    /* respawn clears every active power-up effect (Q8): the 7 new ones and
+       the original shield/rapid/magnet */
+    player.shield = 0; player.rapid = 0; player.magnet = 0;
+    player.spread = 0; player.streams = 1; player.pierce = 0; player.homing = 0;
+    player.nova = 0; player.novaT = 0; player.novaPulses = 0; player.slow = 0; player.double = 0;
     /* respawn protection: clear nearby bullets (deferred — see update()),
        shove enemies away */
     respawnClearPending = true;
@@ -348,6 +496,11 @@ function hurtPlayer() {
       if (d < 200 && d > 0.01) {
         const push = 220 - d, ux = (e.x - player.x) / d, uy = (e.y - player.y) / d;
         e.x += ux * push; e.y += uy * push;
+        e.x = clamp(e.x, 20, W - 20); e.y = clamp(e.y, TOP, H + 60); /* the shove never pushes an enemy into the strip */
+        /* the shove is a teleport, not motion: reset the enemy's swept
+           anchor too, or the player-bullet CCD in this frame would span
+           the jump and invent a hit (P1-02) */
+        e.px = e.x; e.py = e.y;
         if (e.kind === 'comet') { e.vx = e.lvx; e.vy = e.lvy; } /* comets keep their launch speed */
         else { e.vx = ux * 140; e.vy = uy * 140; }
       }
@@ -358,6 +511,12 @@ function hurtPlayer() {
 /* ---- update ---- */
 function update(dt) {
   G.time += dt;
+  /* start-of-frame in-play snapshot (P2-02): every guard this frame — the
+     entry/warn checks in the collision tests, homing, nova and the bomb —
+     reads the same state, so an enemy that enters or finishes its warning
+     mid-frame is in play for the whole frame or not at all, never for a
+     fraction of it */
+  for (const e of enemies) { e.pwarn = e.warn; e.pentered = e.entered; }
   if (G.shake > 0) G.shake = Math.max(0, G.shake - dt * 26);
   if (G.bannerT > 0) G.bannerT -= dt;
   const betweenWaves = G.state === 'playing' && G.spawnLeft === 0 && enemies.length === 0;
@@ -366,11 +525,21 @@ function update(dt) {
   for (let i = parts.length - 1; i >= 0; i--) {
     const p = parts[i]; p.life -= dt;
     if (p.life <= 0) { parts.splice(i, 1); continue; }
-    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= p.drag; p.vy *= p.drag;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    /* drag is normalised to 60fps (P3), like the spark drift: a per-frame
+       factor depends on the refresh rate. At 60fps this is exactly p.drag. */
+    const pdrag = Math.pow(p.drag, dt * 60);
+    p.vx *= pdrag; p.vy *= pdrag;
   }
   for (let i = floats.length - 1; i >= 0; i--) {
     const f = floats[i]; f.life -= dt; f.y -= 34 * dt;
     if (f.life <= 0) floats.splice(i, 1);
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i]; r.life -= dt;
+    /* the ring's maximum radius is the 260px damage radius (P2-2) */
+    r.r = Math.min(260, r.r + (260 - 24) / 0.6 * dt);
+    if (r.life <= 0) rings.splice(i, 1);
   }
   if (G.state === 'title') {
     if (enemies.length < 5 && rng() < 0.02) spawnEnemy(rng() < 0.7 ? 'mite' : 'spinner');
@@ -396,6 +565,7 @@ function update(dt) {
   const SPD = 430;
   player.vx += ((ix / il) * SPD - player.vx) * Math.min(1, dt * 10);
   player.vy += ((iy / il) * SPD - player.vy) * Math.min(1, dt * 10);
+  player.px = player.x; player.py = player.y; /* previous position, for swept collision (LEGACY-P1-1) */
   player.x = clamp(player.x + player.vx * dt, 20, W - 20);
   player.y = clamp(player.y + player.vy * dt, 64, H - 20);
   player.thrust = Math.min(1, Math.hypot(ix, iy));
@@ -409,43 +579,106 @@ function update(dt) {
   if (player.invuln > 0) player.invuln -= dt;
   if (player.rapid > 0) player.rapid -= dt;
   if (player.magnet > 0) player.magnet -= dt;
+  if (player.spread > 0) { player.spread -= dt; if (player.spread <= 0) { player.spread = 0; player.streams = 1; } }
+  if (player.pierce > 0) player.pierce = Math.max(0, player.pierce - dt);
+  if (player.homing > 0) player.homing = Math.max(0, player.homing - dt);
+  if (player.slow > 0) player.slow = Math.max(0, player.slow - dt);
+  if (player.double > 0) player.double = Math.max(0, player.double - dt);
+  if (player.nova > 0) {
+    player.nova -= dt;
+    player.novaT -= dt;
+    /* recurring 4s pulse interval while the effect lasts (Q2): a re-pickup
+       refreshes only the 12s duration, never the pulse timer — a pulse due
+       at 4s is not delayed by a re-pickup at 3.8s. A pulse due in this frame
+       fires even if the duration just ran out (P1-1: the 12s pulse). The
+       epsilon guards against float error; the break keeps an expired effect
+       from firing a second pulse if the timer ever overshoots. */
+    while (player.novaT <= 0.0001) {
+      player.novaT += 4;
+      player.novaPulses++;
+      novaPulse();
+      if (player.nova <= 0) break;
+    }
+    if (player.nova <= 0) { player.nova = 0; player.novaT = 0; }
+  }
   player.fireCd -= dt;
   if ((mouse.down || keys['Space']) && player.fireCd <= 0) {
-    player.fireCd = player.rapid > 0 ? 0.07 : 0.14;
-    const a = player.angle + R(-0.03, 0.03);
-    bullets.push({ x: player.x + Math.cos(a) * 20, y: player.y + Math.sin(a) * 20, vx: Math.cos(a) * 760, vy: Math.sin(a) * 760, r: 4, life: 1.6 });
+    const interval = player.rapid > 0 ? 0.07 : 0.14;
+    /* carry the sub-frame overshoot so the sustained rate is exactly
+       1/interval (P2-10), but never bank idle time (NEW-P2-2): a normal
+       firing overshoot is at most one frame (dt is clamped to 0.05), so a
+       fireCd below -0.05 means the player idled and the next shot is a
+       full interval away. A plain "fireCd = interval" cost ~15% of the
+       rapid rate (25 shots instead of 28 in 2s). */
+    if (player.fireCd < -0.05) player.fireCd = interval;
+    else player.fireCd += interval;
+    const n = player.streams;
+    for (let s = 0; s < n; s++) {
+      const a = player.angle + (s - (n - 1) / 2) * 0.09 + R(-0.03, 0.03);
+      bullets.push({ x: player.x + Math.cos(a) * 20, y: player.y + Math.sin(a) * 20, vx: Math.cos(a) * 760, vy: Math.sin(a) * 760, r: 4, life: 1.6, hit: player.pierce > 0 ? new Set() : null, hom: player.homing > 0 });
+    }
     SFX.shoot();
-    parts.push({ x: player.x + Math.cos(a) * 22, y: player.y + Math.sin(a) * 22, vx: Math.cos(a) * 60, vy: Math.sin(a) * 60, life: 0.12, max: 0.12, size: 5, color: 'cyan', drag: 1 });
-    parts.push({ x: player.x + Math.cos(a) * 24, y: player.y + Math.sin(a) * 24, vx: 0, vy: 0, life: 0.08, max: 0.08, size: 9, color: 'white', drag: 1 });
+    parts.push({ x: player.x + Math.cos(player.angle) * 22, y: player.y + Math.sin(player.angle) * 22, vx: Math.cos(player.angle) * 60, vy: Math.sin(player.angle) * 60, life: 0.12, max: 0.12, size: 5, color: 'cyan', drag: 1 });
+    parts.push({ x: player.x + Math.cos(player.angle) * 24, y: player.y + Math.sin(player.angle) * 24, vx: 0, vy: 0, life: 0.08, max: 0.08, size: 9, color: 'white', drag: 1 });
   }
 
+  /* slow capsule: enemies + enemy bullets run at half speed; the player,
+     player bullets, sparks, combo timer and spawn timer run at full speed */
+  const edt = player.slow > 0 ? dt * 0.5 : dt;
   /* bullets */
   for (let i = bullets.length - 1; i >= 0; i--) {
-    const b = bullets[i]; b.px = b.x; b.py = b.y; b.life -= dt; b.x += b.vx * dt; b.y += b.vy * dt;
-    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < -20 || b.y > H + 20) bullets.splice(i, 1);
+    const b = bullets[i]; b.px = b.x; b.py = b.y; b.life -= dt;
+    /* homing is a per-bullet property set at fire time (Q3), like pierce:
+       a bullet fired while homing is active keeps steering until it expires,
+       and one fired before the pickup never gains it */
+    if (b.hom && enemies.length) {
+      /* gentle steer toward the nearest enemy, before position integration
+         so the segment-collision check stays correct. Enemies this bullet
+         already hit (pierce) are excluded: it can no longer damage them (P1-3). */
+      let best = null, bd = Infinity;
+      for (const e of enemies) { if (b.hit && b.hit.has(e)) continue; if (e.pwarn > 0) continue; /* warning-phase comet: not a target (decision 4, P2-02) */ if (!e.pentered) continue; /* still entering behind the strip (NEW-P1-2, P2-02) */ const d2 = dist2(b.x, b.y, e.x, e.y); if (d2 < bd) { bd = d2; best = e; } }
+      if (best) {
+        const cur = Math.atan2(b.vy, b.vx);
+        const want = angTo(b.x, b.y, best.x, best.y);
+        let diff = want - cur;
+        while (diff > Math.PI) diff -= TAU;
+        while (diff < -Math.PI) diff += TAU;
+        const turn = clamp(diff, -2.2 * dt, 2.2 * dt);
+        const spd = Math.hypot(b.vx, b.vy);
+        b.vx = Math.cos(cur + turn) * spd; b.vy = Math.sin(cur + turn) * spd;
+      }
+    }
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    /* mark, don't delete: an expiring/out-of-bounds bullet is still
+       collision-checked on its final segment below (P2-9). The top bound
+       is the strip's bottom edge, so no bullet ever enters the strip. */
+    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < TOP || b.y > H + 20) b.dead = true;
   }
   for (let i = ebullets.length - 1; i >= 0; i--) {
     if (G.state !== 'playing') break; /* died this frame: stop combat here */
-    const b = ebullets[i]; b.life -= dt; b.x += b.vx * dt; b.y += b.vy * dt;
-    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < -20 || b.y > H + 20) { ebullets.splice(i, 1); continue; }
-    if (dist2(b.x, b.y, player.x, player.y) < (b.r + player.r - 2) * (b.r + player.r - 2)) { ebullets.splice(i, 1); hurtPlayer(); }
+    const b = ebullets[i]; b.life -= dt; b.px = b.x; b.py = b.y; b.x += b.vx * edt; b.y += b.vy * edt;
+    /* swept collision first (LEGACY-P1-1, P2-07): an expiring or exiting
+       bullet is still tested on its final segment this frame, not deleted
+       before the test */
+    if (segDist2(b.px - player.px, b.py - player.py, b.x - player.x, b.y - player.y, 0, 0) < (b.r + player.r - 2) * (b.r + player.r - 2)) { ebullets.splice(i, 1); hurtPlayer(); continue; }
+    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < TOP || b.y > H + 20) { ebullets.splice(i, 1); continue; }
   }
 
   /* enemies */
   for (let i = enemies.length - 1; i >= 0; i--) {
     if (G.state !== 'playing') break; /* died this frame: stop combat here */
-    const e = enemies[i]; e.t += dt;
+    const e = enemies[i]; e.t += edt;
     if (e.flash > 0) e.flash -= dt;
     if (e.kind === 'mite') {
       const a = angTo(e.x, e.y, player.x, player.y);
-      e.vx += (Math.cos(a) * e.speed - e.vx) * Math.min(1, dt * 3);
-      e.vy += (Math.sin(a) * e.speed - e.vy) * Math.min(1, dt * 3);
+      e.vx += (Math.cos(a) * e.speed - e.vx) * Math.min(1, edt * 3);
+      e.vy += (Math.sin(a) * e.speed - e.vy) * Math.min(1, edt * 3);
     } else if (e.kind === 'spinner') {
       const a = angTo(e.x, e.y, player.x, player.y);
-      e.vx += (Math.cos(a) * e.speed - e.vx) * Math.min(1, dt * 1.5);
-      e.vy += (Math.sin(a) * e.speed - e.vy) * Math.min(1, dt * 1.5);
-      e.shootCd -= dt;
-      if (e.shootCd <= 0 && dist2(e.x, e.y, player.x, player.y) < 520 * 520) {
+      e.vx += (Math.cos(a) * e.speed - e.vx) * Math.min(1, edt * 1.5);
+      e.vy += (Math.sin(a) * e.speed - e.vy) * Math.min(1, edt * 1.5);
+      e.shootCd -= edt;
+      if (e.shootCd <= 0 && e.pentered && dist2(e.x, e.y, player.x, player.y) < 520 * 520) { /* an entering spinner does not shoot (P1-03) */
         e.shootCd = 2.3;
         const sa = angTo(e.x, e.y, player.x, player.y);
         ebullets.push({ x: e.x, y: e.y, vx: Math.cos(sa) * 190, vy: Math.sin(sa) * 190, r: 5, life: 4 });
@@ -453,18 +686,24 @@ function update(dt) {
       }
     } else if (e.kind === 'splitter') {
       const a = angTo(e.x, e.y, player.x, player.y);
-      e.vx += (Math.cos(a) * e.speed - e.vx) * Math.min(1, dt * 1.2);
-      e.vy += (Math.sin(a) * e.speed - e.vy) * Math.min(1, dt * 1.2);
+      e.vx += (Math.cos(a) * e.speed - e.vx) * Math.min(1, edt * 1.2);
+      e.vy += (Math.sin(a) * e.speed - e.vy) * Math.min(1, edt * 1.2);
     } else { /* comet: warn at the edge, then launch with a fading trail */
       if (e.warn > 0) {
-        e.warn -= dt;
+        e.warn -= edt;
         if (e.warn <= 0) { e.vx = e.lvx; e.vy = e.lvy; }
       } else if (rng() < 0.9) parts.push({ x: e.x - e.vx * 0.05 + R(-3, 3), y: e.y - e.vy * 0.05 + R(-3, 3), vx: 0, vy: 0, life: 0.35, max: 0.35, size: R(2, 4), color: 'white', drag: 1 });
     }
-    e.x += e.vx * dt; e.y += e.vy * dt;
-    if (e.kind === 'comet' && (e.x < -40 || e.x > W + 40 || e.y < -40 || e.y > H + 40)) { enemies.splice(i, 1); continue; }
-    e.x = clamp(e.x, -60, W + 60); e.y = clamp(e.y, -60, H + 60);
-    if (dist2(e.x, e.y, player.x, player.y) < (e.r + player.r - 4) * (e.r + player.r - 4)) {
+    e.px = e.x; e.py = e.y;
+    e.x += e.vx * edt; e.y += e.vy * edt;
+    if (e.y - e.r >= TOP) e.entered = true; /* sticky: once fully in play, always in play (P2-03) */
+    /* swept collision (LEGACY-P1-1, P2-07): the entry/warn guard uses the
+       start-of-frame snapshot (P2-02), and the test runs before the
+       comet-exit removal so an enemy that exits this frame is still
+       tested on its final segment. A warning-phase comet cannot touch the
+       player (decision 4), and an enemy still entering behind the legend
+       strip cannot touch the player either (NEW-P1-2). */
+    if (e.pwarn <= 0 && e.pentered && segDist2(e.px - player.px, e.py - player.py, e.x - player.x, e.y - player.y, 0, 0) < (e.r + player.r - 4) * (e.r + player.r - 4)) {
       if (player.invuln > 0) {
         /* invulnerable contact: shove the enemy aside, no kill, no score */
         const d = Math.sqrt(dist2(e.x, e.y, player.x, player.y)) || 1;
@@ -476,10 +715,11 @@ function update(dt) {
         hurtPlayer();
         /* a ram is 1 damage, not an instant kill: heavies survive it */
         e.hp--; e.flash = 0.12;
-        if (e.hp <= 0) killEnemy(e, i);
+        if (e.hp <= 0) { killEnemy(e, i); continue; }
       }
-      continue;
     }
+    if (e.kind === 'comet' && (e.x < -40 || e.x > W + 40 || e.y < TOP || e.y > H + 40)) { enemies.splice(i, 1); continue; }
+    e.x = clamp(e.x, -60, W + 60); e.y = clamp(e.y, TOP, H + 60);
   }
   if (respawnClearPending) {
     respawnClearPending = false;
@@ -488,27 +728,58 @@ function update(dt) {
     ebullets = ebullets.filter((b) => dist2(b.x, b.y, player.x, player.y) > 160 * 160);
   }
   if (G.state !== 'playing') return; /* died this frame: no more combat this frame */
-  /* bullets vs enemies */
+  /* bullets vs enemies — a piercing bullet keeps flying and can hit several
+     enemies, but never the same one twice (its hit set). Hits are processed
+     in order of FIRST CONTACT along the bullet's path, not enemy array order
+     (P2-8) and not centre projection (NEW-P1-1): the ordering key is the
+     distance to the enemy's near edge, so a big enemy whose edge is closer
+     is hit before a small enemy whose centre is closer. The segment is the
+     bullet's path RELATIVE to each enemy's path this frame (LEGACY-P2-1),
+     so a fast enemy crossing the bullet cannot be tunnelled past; the
+     ordering key is then the time of first contact, which is comparable
+     across enemies because they share the frame. Enemies past the
+     segment's end still sort by how far along the path they are. */
   for (let i = bullets.length - 1; i >= 0; i--) {
     const b = bullets[i];
-    let dead = false;
+    const bx1 = b.px !== undefined ? b.px : b.x, by1 = b.py !== undefined ? b.py : b.y;
+    const hits = [];
     for (let j = enemies.length - 1; j >= 0; j--) {
       const e = enemies[j];
-      if (segDist2(e.x, e.y, b.px !== undefined ? b.px : b.x, b.py !== undefined ? b.py : b.y, b.x, b.y) < (b.r + e.r) * (b.r + e.r)) {
-        e.hp--; e.flash = 0.12;
-        burst(b.x, b.y, 'cyan', 4, 160);
-        bullets.splice(i, 1); dead = true;
-        if (e.hp <= 0) killEnemy(e, j);
-        break;
-      }
+      if (b.hit && b.hit.has(e)) continue;
+      if (e.pwarn > 0) continue; /* warning-phase comet: not yet in play (decision 4, P2-02) */
+      if (!e.pentered) continue; /* still entering behind the strip (NEW-P1-2, P2-02) */
+      /* the enemy sits at the origin of its own relative frame */
+      const ex1 = e.px !== undefined ? e.px : e.x, ey1 = e.py !== undefined ? e.py : e.y;
+      const x1 = bx1 - ex1, y1 = by1 - ey1;
+      const dx = (b.x - e.x) - x1, dy = (b.y - e.y) - y1, l2 = dx * dx + dy * dy;
+      const segLen = Math.sqrt(l2);
+      const fc = segFirstContact(x1, y1, dx, dy, l2, segLen, b.r + e.r);
+      if (fc) hits.push({ e, t: fc.t, tr: fc.tr });
     }
-    if (dead) continue;
+    /* tie-break by centre projection (the old ordering): two enemies whose
+       near edges are equally far are hit in centre order, so the existing
+       P2-8 case (mite centre 600, splitter centre 617, both first-contact
+       583) still hits the mite first */
+    hits.sort((a, c) => Math.abs(a.t - c.t) > 1e-9 ? a.t - c.t : a.tr - c.tr);
+    for (const h of hits) {
+      const e = h.e;
+      const j = enemies.indexOf(e);
+      if (j < 0) continue; /* already removed by an earlier hit this pass */
+      e.hp--; e.flash = 0.12;
+      burst(b.x, b.y, 'cyan', 4, 160);
+      if (b.hit) b.hit.add(e);
+      if (e.hp <= 0) killEnemy(e, j);
+      if (!b.hit) { bullets.splice(i, 1); break; }
+    }
   }
+  /* last-frame collision (P2-9): bullets that expired or left the screen
+     this frame were still collision-checked above; remove them now */
+  for (let i = bullets.length - 1; i >= 0; i--) if (bullets[i].dead) bullets.splice(i, 1);
   /* sparks + powerups drift toward player */
   const magR = player.magnet > 0 ? 280 : 100;
   for (let i = sparks.length - 1; i >= 0; i--) {
     const s = sparks[i]; s.ph += dt * 3;
-    const d2 = dist2(s.x, s.y, player.x, player.y);
+    let d2 = dist2(s.x, s.y, player.x, player.y);
     if (d2 < magR * magR) {
       const a = angTo(s.x, s.y, player.x, player.y);
       const pull = 520 * (1 - Math.sqrt(d2) / magR) + 120;
@@ -516,7 +787,12 @@ function update(dt) {
     }
     s.beam = d2 < magR * magR;
     s.x += s.vx * dt; s.y += s.vy * dt;
-    s.vx *= 0.985; s.vy *= 0.985;
+    /* drag is normalised to 60fps (P3): a per-frame 0.985 leaves 63.5% of
+       the speed after 1s at 30fps but only 11.4% at 144fps — sparks are
+       combo/score objects, not decoration, so their drift must not depend
+       on the refresh rate. At 60fps this is exactly 0.985. */
+    const sdamp = Math.pow(0.985, dt * 60);
+    s.vx *= sdamp; s.vy *= sdamp;
     /* keep sparks inside the arena; they expire after 14s */
     if (s.x < 16) { s.x = 16; s.vx = Math.abs(s.vx) * 0.5; }
     else if (s.x > W - 16) { s.x = W - 16; s.vx = -Math.abs(s.vx) * 0.5; }
@@ -524,6 +800,10 @@ function update(dt) {
     else if (s.y > H - 16) { s.y = H - 16; s.vy = -Math.abs(s.vy) * 0.5; }
     s.life -= dt;
     if (s.life <= 0) { sparks.splice(i, 1); continue; }
+    /* pickup uses the post-move position (LEGACY-P2-3), like the powerup
+       loop below: a spark that drifts onto the player this frame is
+       harvested this frame, not one frame late */
+    d2 = dist2(s.x, s.y, player.x, player.y);
     if (d2 < (s.r + player.r) * (s.r + player.r)) {
       sparks.splice(i, 1);
       G.sparks++;
@@ -540,6 +820,9 @@ function update(dt) {
     p.life -= dt;
     if (p.life <= 0) { powerups.splice(i, 1); continue; }
     if (dist2(p.x, p.y, player.x, player.y) < (p.r + player.r) * (p.r + player.r)) {
+      /* a repair capsule at full lives is left on the field, not consumed (Q5):
+         no removal, no sound, no REPAIR! — it can be picked up later */
+      if (p.kind === 'repair' && G.lives >= 3) continue;
       powerups.splice(i, 1); applyPowerup(p.kind);
     }
   }
@@ -565,15 +848,16 @@ function update(dt) {
     G.waveT += dt;
     if (G.waveT > 1.6) {
       G.waveT = 0;
-      G.score += 250 * G.wave;
-      floats.push({ x: W / 2, y: H * 0.42, text: 'WAVE CLEAR  +' + (250 * G.wave), life: 1.4, max: 1.4, color: '#7dff6a' });
+      const bonus = 250 * G.wave * (player.double > 0 ? 2 : 1);
+      G.score += bonus;
+      floats.push({ x: W / 2, y: H * 0.42, text: 'WAVE CLEAR  +' + bonus, life: 1.4, max: 1.4, color: '#7dff6a' });
       for (let i = 0; i < 3; i++) spawnSpark();
       startWave(G.wave + 1);
     }
   } else G.waveT = 0;
 }
 function driftAll(dt) {
-  for (const e of enemies) { e.t += dt; e.x += Math.sin(e.t * 0.7) * 12 * dt; e.y += Math.cos(e.t * 0.5) * 10 * dt; }
+  for (const e of enemies) { e.t += dt; e.x += Math.sin(e.t * 0.7) * 12 * dt; e.y += Math.cos(e.t * 0.5) * 10 * dt; e.y = Math.max(e.y, TOP); /* staged drift never enters the strip */ }
   for (const s of sparks) { s.ph += dt * 3; s.x += Math.sin(s.ph) * 8 * dt; s.y += Math.cos(s.ph * 0.8) * 8 * dt; }
 }
 
@@ -601,14 +885,17 @@ function drawShip(x, y, angle, scale, color) {
 function render() {
   ctx.save();
   if (G.shake > 0) ctx.translate(R(-G.shake, G.shake) * 0.5, R(-G.shake, G.shake) * 0.5);
-  if (backdrop) ctx.drawImage(backdrop, 0, 0, W, H);
+  /* the backdrop and the wave tint are drawn 8px oversize so the screen
+     shake (at most a 6px shift) never leaves an unpainted strip at the
+     canvas edge (LEGACY-P2-5) */
+  if (backdrop) ctx.drawImage(backdrop, -8, -8, W + 16, H + 16);
   /* wave atmosphere: deep blue early, purple void mid, deep red late */
   if (G.wave >= 4) {
     const tc = G.wave >= 7 ? '120,30,50' : '90,40,140';
     const tg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.7);
     tg.addColorStop(0, 'rgba(' + tc + ',0)');
     tg.addColorStop(1, 'rgba(' + tc + ',' + (G.wave >= 7 ? 0.16 : 0.12) + ')');
-    ctx.fillStyle = tg; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = tg; ctx.fillRect(-8, -8, W + 16, H + 16);
   }
   for (const s of stars) {
     const a = 0.35 + 0.65 * Math.abs(Math.sin(s.tw));
@@ -635,23 +922,24 @@ function render() {
   }
   for (const p of powerups) {
     const bob = Math.sin(p.ph) * 3;
+    const pdef = POW[p.kind];
     if (p.life !== undefined && p.life < 3) ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(G.time * 10));
     ctx.globalCompositeOperation = 'lighter';
-    drawGlow(p.x, p.y + bob, 52, p.kind === 'shield' ? GLOWS.cyan : p.kind === 'rapid' ? GLOWS.orange : p.kind === 'magnet' ? GLOWS.green : GLOWS.white);
+    drawGlow(p.x, p.y + bob, 52, GLOWS[pdef.glow]);
     ctx.globalCompositeOperation = 'source-over';
     ctx.fillStyle = 'rgba(4,10,24,0.85)';
-    ctx.strokeStyle = p.kind === 'shield' ? '#35e0ff' : p.kind === 'rapid' ? '#ff9a3d' : p.kind === 'magnet' ? '#7dff6a' : '#ffffff';
+    ctx.strokeStyle = pdef.color;
     ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(p.x, p.y + bob, 12, 0, TAU); ctx.fill(); ctx.stroke();
     ctx.fillStyle = ctx.strokeStyle;
     ctx.font = 'bold 13px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(p.kind === 'shield' ? 'S' : p.kind === 'rapid' ? 'R' : p.kind === 'magnet' ? 'M' : 'B', p.x, p.y + bob + 0.5);
+    ctx.fillText(pdef.letter, p.x, p.y + bob + 0.5);
     ctx.globalAlpha = 1;
   }
   for (const e of enemies) {
     if (e.warn > 0) {
       /* incoming comet: pulsing edge warning arrow in its travel direction */
-      const ax = clamp(e.x, 30, W - 30), ay = clamp(e.y, 30, H - 30);
+      const ax = clamp(e.x, 30, W - 30), ay = clamp(e.y, TOP + 10, H - 30);
       const aa = Math.atan2(e.lvy, e.lvx);
       ctx.save(); ctx.translate(ax, ay); ctx.rotate(aa);
       ctx.globalAlpha = 0.6 + 0.4 * Math.sin(G.time * 14);
@@ -717,6 +1005,20 @@ function render() {
     ctx.strokeStyle = 'rgba(255,77,94,0.5)'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(b.x - b.vx * 0.06, b.y - b.vy * 0.06); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
+  /* nova rings are clipped to the playfield so the shockwave never draws
+     into the legend strip */
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, TOP, W, H - TOP); ctx.clip();
+  for (const r of rings) {
+    /* nova shockwave: expanding yellow ring, fading as it grows */
+    ctx.globalAlpha = Math.max(0, r.life / r.max) * 0.9;
+    ctx.strokeStyle = '#ffd94d'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, TAU); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,217,77,0.45)'; ctx.lineWidth = 10;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r * 0.92, 0, TAU); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
   for (const b of ebullets) {
     /* small amber diamond + red ring: distinct from the pink mite diamonds */
@@ -760,6 +1062,8 @@ function render() {
     ctx.fillText('CLEAR THE FIELD', W / 2, H * 0.36 + 42);
     ctx.globalAlpha = 1;
   }
+  /* the legend strip sits on top in every state, after all other drawing */
+  drawLegendStrip();
 }
 function drawPlayer() {
   const blink = player.invuln > 0 && Math.floor(G.time * 12) % 2 === 0;
@@ -787,50 +1091,103 @@ function drawPlayer() {
   }
   ctx.restore();
 }
+/* legend strip: a solid black row at the very top listing all 11 capsules
+   with a terse English label each. Interface only — it never participates
+   in gameplay. Drawn last in render() so it stays clean in every state. */
+const LEGEND = [
+  ['shield', 'blocks a hit'], ['rapid', 'faster fire'], ['magnet', 'pulls sparks'],
+  ['bomb', 'clears screen'], ['spread', '+1 stream'], ['pierce', 'shots pass through'],
+  ['homing', 'bullets steer'], ['nova', 'shockwave'], ['slow', 'enemies + bullets 1/2 speed'],
+  ['repair', '+1 life'], ['double', 'score x2, sparks x2'],
+];
+function drawLegendStrip() {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, W, TOP);
+  ctx.strokeStyle = 'rgba(53,224,255,0.5)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, TOP + 0.5); ctx.lineTo(W, TOP + 0.5); ctx.stroke();
+  ctx.textBaseline = 'middle';
+  /* fit the strip to the window (NEW-P2-7): measure at the base size and
+     scale the font, logos and gaps down only when the strip would overflow,
+     so a narrow window clips nothing; at 1280px with the old labels the
+     scale is 1 and the rendering is unchanged */
+  ctx.font = '11px system-ui, sans-serif';
+  const widths = LEGEND.map(([, label]) => ctx.measureText(label).width);
+  const total = 10 + widths.reduce((a, w) => a + 38 + w, 0);
+  const scale = total > W - 10 ? (W - 10) / total : 1;
+  /* no minimum font/logo size (P2-05): a floor (7px/5px) makes the text
+     wider than the space the layout reserved for it, so a narrow window
+     overflows. The scale alone guarantees the fit; at 1280px the scale is
+     1 and the rendering is unchanged. */
+  const fs = Math.max(1, Math.floor(11 * scale));
+  const logoR = Math.max(1, 10 * scale);
+  const labelX = 2 * logoR + 4 * scale;
+  const gap = 14 * scale;
+  let x = 10;
+  for (let k = 0; k < LEGEND.length; k++) {
+    const [kind, label] = LEGEND[k];
+    const def = POW[kind];
+    /* capsule logo: the same coloured circle + letter as the in-game drops,
+       without the glow so the strip stays clean */
+    ctx.fillStyle = 'rgba(4,10,24,0.9)';
+    ctx.strokeStyle = def.color; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x + logoR, TOP / 2, logoR, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = def.color; ctx.font = 'bold ' + fs + 'px ' + MONO; ctx.textAlign = 'center';
+    ctx.fillText(def.letter, x + logoR, TOP / 2 + 0.5);
+    ctx.fillStyle = '#cfe8ff'; ctx.font = fs + 'px system-ui, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(label, x + labelX, TOP / 2);
+    x += labelX + widths[k] * scale + gap;
+  }
+}
 function drawHUD() {
   ctx.textBaseline = 'alphabetic';
   /* score, top center */
   ctx.textAlign = 'center';
   ctx.font = '600 13px system-ui, sans-serif'; ctx.fillStyle = '#8fb8d8';
-  ctx.fillText('S C O R E', W / 2, 26);
+  ctx.fillText('S C O R E', W / 2, TOP + 26);
   ctx.font = 'bold 34px ' + MONO; ctx.fillStyle = '#ffffff';
-  ctx.fillText(String(G.score).padStart(6, '0'), W / 2, 60);
+  ctx.fillText(String(G.score).padStart(6, '0'), W / 2, TOP + 60);
   if (G.combo > 0) {
     const frac = G.comboT / COMBO_WINDOW;
     const nextIn = G.mult >= 8 ? 0 : G.mult * 5 - G.combo;
     ctx.font = 'bold ' + (17 + Math.round(Math.sin(G.time * 8) * 2)) + 'px ' + MONO; ctx.fillStyle = '#ffd94d';
     ctx.shadowColor = '#ffd94d'; ctx.shadowBlur = 14;
-    ctx.fillText('COMBO x' + G.mult, W / 2, 82);
+    ctx.fillText('COMBO x' + G.mult, W / 2, TOP + 82);
     ctx.shadowBlur = 0;
     ctx.fillStyle = 'rgba(255,217,77,0.35)';
-    ctx.fillRect(W / 2 - 55, 90, 110, 4);
+    ctx.fillRect(W / 2 - 55, TOP + 90, 110, 4);
     ctx.fillStyle = '#ffd94d';
-    ctx.fillRect(W / 2 - 55, 90, 110 * frac, 4);
+    ctx.fillRect(W / 2 - 55, TOP + 90, 110 * frac, 4);
     ctx.font = '11px ' + MONO; ctx.fillStyle = '#ffd94d';
-    ctx.fillText(G.mult >= 8 ? 'MAX CHAIN ' + G.combo + ' · SPARKS ' + G.sparks : 'HARVEST CHAIN ' + G.combo + ' · SPARKS ' + G.sparks + ' · NEXT x' + (G.mult + 1) + ' IN ' + nextIn, W / 2, 106);
+    ctx.fillText(G.mult >= 8 ? 'MAX CHAIN ' + G.combo + ' · SPARKS ' + G.sparks : 'HARVEST CHAIN ' + G.combo + ' · SPARKS ' + G.sparks + ' · NEXT x' + (G.mult + 1) + ' IN ' + nextIn, W / 2, TOP + 106);
   }
   /* lives, top left */
   ctx.textAlign = 'left';
   ctx.font = '600 13px system-ui, sans-serif'; ctx.fillStyle = '#8fb8d8';
-  ctx.fillText('LIVES', 24, 26);
-  for (let i = 0; i < Math.max(0, G.lives); i++) drawShip(40 + i * 30, 48, -Math.PI / 2, 0.85, '#19b8e6');
+  ctx.fillText('LIVES', 24, TOP + 26);
+  for (let i = 0; i < Math.max(0, G.lives); i++) drawShip(40 + i * 30, TOP + 48, -Math.PI / 2, 0.85, '#19b8e6');
   if (player.shield > 0) {
     ctx.font = 'bold 13px system-ui, sans-serif'; ctx.fillStyle = '#35e0ff';
-    ctx.fillText('SHIELD', 24, 74);
+    ctx.fillText('SHIELD', 24, TOP + 74);
   }
   /* wave, top right */
   ctx.textAlign = 'right';
   ctx.font = '600 13px system-ui, sans-serif'; ctx.fillStyle = '#8fb8d8';
-  ctx.fillText('WAVE', W - 24, 26);
+  ctx.fillText('WAVE', W - 24, TOP + 26);
   ctx.font = 'bold 34px ' + MONO; ctx.fillStyle = '#ffffff';
-  ctx.fillText(String(Math.max(1, G.wave)), W - 24, 60);
+  ctx.fillText(String(Math.max(1, G.wave)), W - 24, TOP + 60);
   ctx.font = '600 13px system-ui, sans-serif'; ctx.fillStyle = '#8fb8d8';
-  ctx.fillText('HOSTILES ' + (enemies.length + G.spawnLeft), W - 24, 82);
+  ctx.fillText('HOSTILES ' + (enemies.length + G.spawnLeft), W - 24, TOP + 82);
   /* power-up timers, bottom right */
   let py = H - 24;
   ctx.textAlign = 'right'; ctx.font = 'bold 12px system-ui, sans-serif';
   if (player.rapid > 0) { ctx.fillStyle = '#ff9a3d'; ctx.fillText('RAPID ' + Math.ceil(player.rapid) + 's', W - 24, py); py -= 18; }
   if (player.magnet > 0) { ctx.fillStyle = '#7dff6a'; ctx.fillText('MAGNET ' + Math.ceil(player.magnet) + 's', W - 24, py); py -= 18; }
+  if (player.spread > 0) { ctx.fillStyle = '#a78bfa'; ctx.fillText('SPREAD x' + player.streams + ' ' + Math.ceil(player.spread) + 's', W - 24, py); py -= 18; }
+  if (player.pierce > 0) { ctx.fillStyle = '#ff4d5e'; ctx.fillText('PIERCE ' + Math.ceil(player.pierce) + 's', W - 24, py); py -= 18; }
+  if (player.homing > 0) { ctx.fillStyle = '#ff4fd8'; ctx.fillText('HOMING ' + Math.ceil(player.homing) + 's', W - 24, py); py -= 18; }
+  if (player.nova > 0) { ctx.fillStyle = '#ffd94d'; ctx.fillText('NOVA ' + Math.ceil(player.nova) + 's', W - 24, py); py -= 18; }
+  if (player.slow > 0) { ctx.fillStyle = '#8fb8ff'; ctx.fillText('SLOW ' + Math.ceil(player.slow) + 's', W - 24, py); py -= 18; }
+  if (player.double > 0) { ctx.fillStyle = '#ffb84d'; ctx.fillText('DOUBLE ' + Math.ceil(player.double) + 's', W - 24, py); py -= 18; }
   /* hints, bottom left */
   ctx.textAlign = 'left'; ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = 'rgba(143,184,216,0.75)';
   ctx.fillText('WASD / ARROWS move · MOUSE aim · HOLD CLICK / SPACE fire · P pause · M mute', 24, H - 24);
@@ -854,7 +1211,7 @@ function drawSparkIcon(x, y) {
 }
 function drawCapsuleIcon(x, y, letter, color) {
   ctx.globalCompositeOperation = 'lighter';
-  drawGlow(x, y, 34, color === '#35e0ff' ? GLOWS.cyan : color === '#ff9a3d' ? GLOWS.orange : color === '#7dff6a' ? GLOWS.green : GLOWS.white);
+  drawGlow(x, y, 34, glowFor(color));
   ctx.globalCompositeOperation = 'source-over';
   ctx.fillStyle = 'rgba(4,10,24,0.9)';
   ctx.strokeStyle = color; ctx.lineWidth = 2;
@@ -888,20 +1245,31 @@ function drawTitle() {
   ctx.globalCompositeOperation = 'source-over';
   drawShip(cx, cy, 0, 1.6, '#19b8e6');
   for (let i = 0; i < 3; i++) drawSparkIcon(cx - 64 - i * 34, cy + Math.sin(G.time * 2 + i * 1.7) * 10);
-  panel(W / 2, H * 0.52, 540, 168);
+  panel(W / 2, H * 0.52, 560, 180);
   const gy = H * 0.52;
   ctx.textBaseline = 'middle';
-  drawSparkIcon(W / 2 - 252, gy - 56);
+  drawSparkIcon(W / 2 - 252, gy - 62);
   ctx.textAlign = 'left'; ctx.font = '15px system-ui, sans-serif'; ctx.fillStyle = '#cfe8ff';
-  ctx.fillText('HARVEST SPARKS — CHAIN PICKUPS FOR COMBO x8', W / 2 - 232, gy - 56);
-  const caps = [['S', '#35e0ff'], ['R', '#ff9a3d'], ['M', '#7dff6a'], ['B', '#ffffff']];
-  caps.forEach((c, i) => drawCapsuleIcon(W / 2 - 252 + i * 32, gy - 22, c[0], c[1]));
-  ctx.textAlign = 'left';
-  ctx.fillText('CAPSULES: SHIELD · RAPID · MAGNET · BOMB', W / 2 - 116, gy - 22);
-  ctx.textAlign = 'center';
-  ctx.fillText('WASD / ARROWS — FLY', W / 2, gy + 12);
-  ctx.fillText('MOUSE — AIM · HOLD CLICK / SPACE — FIRE', W / 2, gy + 38);
-  ctx.fillText('3 LIVES — SURVIVE THE WAVES', W / 2, gy + 64);
+  ctx.fillText('HARVEST SPARKS — CHAIN PICKUPS FOR COMBO x8', W / 2 - 232, gy - 62);
+  /* all 11 capsules: icon + name, two rows */
+  const capRow1 = [['S', '#35e0ff', 'SHIELD'], ['R', '#ff9a3d', 'RAPID'], ['M', '#7dff6a', 'MAGNET'], ['B', '#ffffff', 'BOMB'], ['W', '#a78bfa', 'SPREAD'], ['P', '#ff4d5e', 'PIERCE']];
+  const capRow2 = [['H', '#ff4fd8', 'HOMING'], ['N', '#ffd94d', 'NOVA'], ['T', '#8fb8ff', 'SLOW'], ['+', '#ff8ab0', 'REPAIR'], ['D', '#ffb84d', 'DOUBLE']];
+  function drawCapRow(caps, y) {
+    const cell = 86, total = caps.length * cell;
+    let x = W / 2 - total / 2;
+    for (const c of caps) {
+      drawCapsuleIcon(x + 11, y, c[0], c[1]);
+      ctx.font = '12px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillStyle = '#cfe8ff';
+      ctx.fillText(c[2], x + 26, y);
+      x += cell;
+    }
+  }
+  drawCapRow(capRow1, gy - 30);
+  drawCapRow(capRow2, gy - 2);
+  ctx.textAlign = 'center'; ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText('WASD / ARROWS — FLY', W / 2, gy + 30);
+  ctx.fillText('MOUSE — AIM · HOLD CLICK / SPACE — FIRE', W / 2, gy + 56);
+  ctx.fillText('3 LIVES — SURVIVE THE WAVES', W / 2, gy + 80);
   ctx.textBaseline = 'alphabetic';
   ctx.font = 'bold 22px system-ui, sans-serif'; ctx.fillStyle = '#ffffff';
   ctx.fillText(Math.floor(G.time * 2) % 2 === 0 ? '▶  PRESS ENTER OR CLICK TO START' : 'PRESS ENTER OR CLICK TO START', W / 2, H * 0.70);
@@ -985,7 +1353,7 @@ function tableau(kind, seed) {
     G.banner = ''; G.bannerT = 0;
     freezeDemo = true; /* staged frame must not decay before the screenshot */
   } else if (kind === 'over') {
-    bullets = []; ebullets = []; enemies = []; sparks = []; powerups = [];
+    bullets = []; ebullets = []; enemies = []; sparks = []; powerups = []; rings = [];
     G.state = 'over'; G.overAt = G.time; G.lives = 0; G.overScore = 3420; G.overWave = 6; G.score = 3420; G.wave = 6;
     /* staged display values only: demo mode never persists them (see hurtPlayer) */
     G.best = Math.max(G.best, 3420); G.newBest = true;
